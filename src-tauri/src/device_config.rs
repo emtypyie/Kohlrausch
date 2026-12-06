@@ -118,12 +118,9 @@ fn binding_bytes(action: &KeyAction, macros: &[&MacroDefinition]) -> Result<[u8;
                 .ok_or_else(|| format!("Macro '{macro_id}' is not available for sync"))?;
             Ok([3, 0, 0, index as u8, 0, 0, 0, 0])
         }
-        KeyAction::Website { .. } => {
-            Err("Website actions run on the host and cannot be stored on the macropad.".to_owned())
-        }
-        KeyAction::Application { .. } => Err(
-            "Application actions run on the host and cannot be stored on the macropad.".to_owned(),
-        ),
+        // Host actions: the firmware reports the key press over USB and the
+        // desktop app (running in the tray) opens the website/application.
+        KeyAction::Website { .. } | KeyAction::Application { .. } => Ok([4, 0, 0, 0, 0, 0, 0, 0]),
     }
 }
 
@@ -472,7 +469,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_host_only_actions_with_a_truthful_error() {
+    fn host_actions_become_host_event_bindings_but_not_macro_steps() {
         let mut profile = default_profile();
         set(
             &mut profile,
@@ -483,8 +480,11 @@ mod tests {
                 label: None,
             },
         );
-        let error = build_device_config(&profile, &MacroLibrary::default()).unwrap_err();
-        assert!(error.contains("Website actions run on the host"));
+        let payload = build_device_config(&profile, &MacroLibrary::default()).unwrap();
+        assert_eq!(
+            &payload.bytes[CONFIG_HEADER_SIZE..CONFIG_HEADER_SIZE + 8],
+            &[4, 0, 0, 0, 0, 0, 0, 0]
+        );
 
         let mut profile = default_profile();
         set(

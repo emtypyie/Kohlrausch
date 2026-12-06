@@ -558,7 +558,7 @@ fn save_profile_in_dir(profile: &Profile, dir: &std::path::Path) -> Result<(), S
     replace_file(&temp, &path).map_err(|e| { let _ = fs::remove_file(&temp); format!("Cannot atomically replace profile: {e}") })
 }
 
-fn valid_http_url(value: &str) -> bool {
+pub(crate) fn valid_http_url(value: &str) -> bool {
     let Some((scheme, rest)) = value.split_once("://") else { return false; };
     if !matches!(scheme, "http" | "https") || rest.trim().is_empty() || rest.chars().any(char::is_whitespace) { return false; }
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();

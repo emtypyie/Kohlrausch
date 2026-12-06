@@ -2,11 +2,13 @@ use crate::config::{
     self, KeyAction, LayerConfig, MacroDefinition, MacroLibrary, MacroLoopMode, MacroStep,
     MacroTiming, MouseActionKind, Profile,
 };
+use crate::device::{self, DeviceService, Link};
 use crate::device_config;
+use crate::flash;
 use serde::{Deserialize, Serialize};
 use std::fs;
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{Manager, State};
 
@@ -81,9 +83,13 @@ pub struct PortScan {
     firmware_version: Option<String>,
 }
 
-pub(crate) struct DeviceIdentity {
-    pub(crate) port: String,
-    pub(crate) firmware_version: String,
+pub(crate) use crate::device::DeviceIdentity;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FlashResult {
+    status: String,
+    firmware_version: String,
 }
 
 #[derive(Serialize)]
@@ -274,78 +280,6 @@ pub(crate) fn serial_ports() -> Result<Vec<String>, String> {
     Ok(ports)
 }
 
-fn parse_hello(response: &str) -> Option<String> {
-    let mut fields = response.split_whitespace();
-    if fields.next()? != "KOHLRAUSCH/1"
-        || fields.next()? != "DEVICE"
-        || fields.next()? != config::BOARD_ID
-    {
-        return None;
-    }
-    let firmware_version = fields.next()?;
-    if fields.next().is_some() || firmware_version.is_empty() {
-        return None;
-    }
-    Some(firmware_version.to_owned())
-}
-
-fn read_line(port: &mut dyn serialport::SerialPort, capacity: usize) -> Result<String, String> {
-    let mut response = Vec::with_capacity(capacity);
-    let mut byte = [0_u8; 1];
-    loop {
-        match port.read(&mut byte) {
-            Ok(1) if byte[0] == b'\n' => break,
-            Ok(1) if byte[0] != b'\r' => {
-                if response.len() >= capacity {
-                    return Err("Device response exceeded the expected length".to_owned());
-                }
-                response.push(byte[0]);
-            }
-            Ok(_) => break,
-            Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
-                return Err("Timed out waiting for the device response".to_owned())
-            }
-            Err(error) => return Err(format!("Cannot read device response: {error}")),
-        }
-    }
-    String::from_utf8(response).map_err(|_| "Device response was not valid UTF-8".to_owned())
-}
-
-fn send_line(port: &mut dyn serialport::SerialPort, line: &str) -> Result<(), String> {
-    port.write_all(line.as_bytes())
-        .and_then(|()| port.flush())
-        .map_err(|error| format!("Cannot write to the device: {error}"))
-}
-
-fn probe_firmware(port_name: &str) -> Option<String> {
-    let mut port = serialport::new(port_name, 115_200)
-        .timeout(Duration::from_millis(200))
-        .open()
-        .ok()?;
-    let _ = port.write_data_terminal_ready(false);
-    let _ = port.write_request_to_send(false);
-    send_line(port.as_mut(), "KOHLRAUSCH/1 HELLO\n").ok()?;
-    parse_hello(&read_line(port.as_mut(), 128).ok()?)
-}
-
-fn open_detected_device() -> Result<(Box<dyn serialport::SerialPort>, DeviceIdentity), String> {
-    let mut identity = detect_kohlrausch_device().ok_or_else(|| {
-        "No Kohlrausch firmware handshake was detected. Connect the macropad and refresh ports."
-            .to_owned()
-    })?;
-    let mut port = serialport::new(&identity.port, 115_200)
-        .timeout(Duration::from_secs(2))
-        .open()
-        .map_err(|error| format!("Cannot open {}: {error}", identity.port))?;
-    let _ = port.write_data_terminal_ready(false);
-    let _ = port.write_request_to_send(false);
-    send_line(port.as_mut(), "KOHLRAUSCH/1 HELLO\n")?;
-    let response = read_line(port.as_mut(), 128)?;
-    identity.firmware_version = parse_hello(&response)
-        .ok_or_else(|| "The serial port did not identify as Kohlrausch firmware".to_owned())?;
-    Ok((port, identity))
-}
-
 fn hex_encode(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut encoded = String::with_capacity(bytes.len() * 2);
@@ -356,25 +290,29 @@ fn hex_encode(bytes: &[u8]) -> String {
     encoded
 }
 
-fn config_response(port: &mut dyn serialport::SerialPort, step: &str) -> Result<String, String> {
-    let response = read_line(port, 256)?;
+const CONFIG_REPLY_WAIT: Duration = Duration::from_secs(3);
+
+fn config_response(link: &mut Link, step: &str) -> Result<String, String> {
+    let response = link.read_response(CONFIG_REPLY_WAIT)?;
     if let Some(code) = response.strip_prefix("KOHLRAUSCH/1 CONFIG ERROR ") {
-        return Err(format!(
-            "Device rejected configuration during {step}: {code}"
-        ));
+        if code == "config-binding" {
+            return Err(format!(
+                "Device rejected configuration during {step}: {code}. If the profile has website or application keys, update the macropad firmware with FLASH first."
+            ));
+        }
+        return Err(format!("Device rejected configuration during {step}: {code}"));
     }
     Ok(response)
 }
 
 fn sync_payload(
-    port: &mut dyn serialport::SerialPort,
+    port: &mut Link,
     payload: &device_config::DeviceConfigPayload,
 ) -> Result<Option<u32>, String> {
     let crc = format!("{:08X}", payload.crc);
-    send_line(
-        port,
+    port.send_line(
         &format!(
-            "KOHLRAUSCH/1 CONFIG BEGIN {} {}\n",
+            "KOHLRAUSCH/1 CONFIG BEGIN {} {}",
             payload.bytes.len(),
             crc
         ),
@@ -387,10 +325,9 @@ fn sync_payload(
 
     for (index, chunk) in payload.bytes.chunks(64).enumerate() {
         let offset = index * 64;
-        send_line(
-            port,
+        port.send_line(
             &format!(
-                "KOHLRAUSCH/1 CONFIG DATA {} {}\n",
+                "KOHLRAUSCH/1 CONFIG DATA {} {}",
                 offset,
                 hex_encode(chunk)
             ),
@@ -402,10 +339,9 @@ fn sync_payload(
         }
     }
 
-    send_line(
-        port,
+    port.send_line(
         &format!(
-            "KOHLRAUSCH/1 CONFIG COMMIT {} {}\n",
+            "KOHLRAUSCH/1 CONFIG COMMIT {} {}",
             payload.bytes.len(),
             crc
         ),
@@ -416,7 +352,7 @@ fn sync_payload(
         return Err(format!("Unexpected device response: {saved}"));
     }
 
-    send_line(port, "KOHLRAUSCH/1 CONFIG STATUS\n")?;
+    port.send_line("KOHLRAUSCH/1 CONFIG STATUS")?;
     let status = config_response(port, "status")?;
     let fields = status.split_whitespace().collect::<Vec<_>>();
     let expected_crc_field = format!("crc={crc}");
@@ -446,22 +382,12 @@ fn sync_payload(
     Ok(sequence)
 }
 
+/// One-shot probe for the CLI, which runs without the background service.
 pub(crate) fn detect_kohlrausch_device() -> Option<DeviceIdentity> {
-    serialport::available_ports()
-        .ok()?
-        .into_iter()
-        .find_map(|port| match &port.port_type {
-            serialport::SerialPortType::UsbPort(info) if info.vid == 0x2E8A => {
-                probe_firmware(&port.port_name).map(|firmware_version| DeviceIdentity {
-                    port: port.port_name,
-                    firmware_version,
-                })
-            }
-            _ => None,
-        })
+    device::find_device().map(|link| link.identity.clone())
 }
 
-fn scan_ports_inner() -> PortScan {
+fn scan_ports_inner(service: &DeviceService) -> PortScan {
     let ports = match serial_ports() {
         Ok(ports) => ports,
         Err(error) => {
@@ -473,8 +399,10 @@ fn scan_ports_inner() -> PortScan {
             };
         }
     };
-    let identity = detect_kohlrausch_device();
-    let status = if ports.is_empty() {
+    let identity = service.identity();
+    let status = if service.is_paused() {
+        "Firmware update in progress".to_owned()
+    } else if ports.is_empty() {
         "No serial ports detected".to_owned()
     } else if let Some(device) = &identity {
         format!(
@@ -685,6 +613,7 @@ fn update_macro_draft(
 pub async fn bootstrap(
     state: State<'_, AppState>,
     startup: State<'_, StartupRoute>,
+    service: State<'_, Arc<DeviceService>>,
 ) -> Result<Bootstrap, String> {
     let workspace = {
         let _guard = state
@@ -693,7 +622,7 @@ pub async fn bootstrap(
             .map_err(|_| "Configuration lock is unavailable".to_owned())?;
         load_workspace()?
     };
-    let scan = scan_ports_inner();
+    let scan = scan_ports_inner(&service);
     Ok(Bootstrap {
         workspace,
         startup_section: startup.section.clone(),
@@ -716,21 +645,37 @@ pub async fn get_workspace(state: State<'_, AppState>) -> Result<Workspace, Stri
 }
 
 #[tauri::command]
-pub async fn scan_ports() -> Result<PortScan, String> {
-    Ok(scan_ports_inner())
+pub async fn scan_ports(service: State<'_, Arc<DeviceService>>) -> Result<PortScan, String> {
+    Ok(scan_ports_inner(&service))
 }
 
 #[tauri::command]
-pub async fn sync_profile(state: State<'_, AppState>) -> Result<DeviceSyncResult, String> {
-    let _guard = state
-        .write_lock
-        .lock()
-        .map_err(|_| "Configuration lock is unavailable".to_owned())?;
-    let profile = config::load_active_profile()?;
-    let library = config::load_macro_library()?;
-    let payload = device_config::build_device_config(&profile, &library)?;
-    let (mut port, identity) = open_detected_device()?;
-    let sequence = sync_payload(port.as_mut(), &payload)?;
+pub async fn sync_profile(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    service: State<'_, Arc<DeviceService>>,
+) -> Result<DeviceSyncResult, String> {
+    let (profile, payload) = {
+        let _guard = state
+            .write_lock
+            .lock()
+            .map_err(|_| "Configuration lock is unavailable".to_owned())?;
+        let profile = config::load_active_profile()?;
+        let library = config::load_macro_library()?;
+        let payload = device_config::build_device_config(&profile, &library)?;
+        (profile, payload)
+    };
+    let service = service.inner().clone();
+    let (identity, sequence, payload) = tauri::async_runtime::spawn_blocking(move || {
+        service
+            .with_link(Some(&app), |link| {
+                let sequence = sync_payload(link, &payload)?;
+                Ok((link.identity.clone(), sequence))
+            })
+            .map(|(identity, sequence)| (identity, sequence, payload))
+    })
+    .await
+    .map_err(|error| format!("Sync task failed: {error}"))??;
     let crc = format!("{:08X}", payload.crc);
     let status = format!(
         "Synced profile \"{}\" to {} · {} bytes · {} macro(s) · CRC {}",
@@ -748,6 +693,69 @@ pub async fn sync_profile(state: State<'_, AppState>) -> Result<DeviceSyncResult
         firmware_version: identity.firmware_version,
         sequence,
     })
+}
+
+/// FLASH: pick a .uf2, validate it, confirm explicitly, update, verify.
+/// Returns `None` when the user cancels at any point.
+#[tauri::command]
+pub async fn flash_firmware(
+    app: tauri::AppHandle,
+    service: State<'_, Arc<DeviceService>>,
+) -> Result<Option<FlashResult>, String> {
+    let service = service.inner().clone();
+    let window = app.get_webview_window("main");
+    tauri::async_runtime::spawn_blocking(move || -> Result<Option<FlashResult>, String> {
+        let mut picker = rfd::FileDialog::new();
+        if let Some(window) = &window {
+            picker = picker.set_parent(window);
+        }
+        let Some(path) = picker
+            .set_title("Choose Kohlrausch firmware")
+            .add_filter("RP2040 firmware", &["uf2"])
+            .pick_file()
+        else {
+            return Ok(None);
+        };
+        let firmware = flash::read_firmware_file(&path)?;
+        let target = flash::current_target(&service)?;
+        let target_text = match &target {
+            flash::FlashTarget::Device(identity) => format!(
+                "Kohlrausch macropad on {} (running firmware {})",
+                identity.port, identity.firmware_version
+            ),
+            flash::FlashTarget::BootDrive(drive) => format!(
+                "RP2040 boot drive {} (a board already in update mode)",
+                drive.display()
+            ),
+        };
+        let file_name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let mut dialog = rfd::MessageDialog::new();
+        if let Some(window) = &window {
+            dialog = dialog.set_parent(window);
+        }
+        let confirmed = dialog
+            .set_level(rfd::MessageLevel::Warning)
+            .set_title("Flash Kohlrausch firmware")
+            .set_description(format!(
+                "Write firmware {} ({}, {} KB) to:\n{}\n\nThe macropad restarts and its keys stop working for a few seconds. Key settings already synced to it are kept. Do not unplug it until FLASH finishes.\n\nContinue?",
+                firmware.version,
+                file_name,
+                firmware.flash_bytes / 1024,
+                target_text
+            ))
+            .set_buttons(rfd::MessageButtons::OkCancel)
+            .show();
+        if confirmed != rfd::MessageDialogResult::Ok {
+            return Ok(None);
+        }
+        let status = flash::run_flash(&app, &service, &firmware)?;
+        Ok(Some(FlashResult { status, firmware_version: firmware.version.clone() }))
+    })
+    .await
+    .map_err(|error| format!("Flash task failed: {error}"))?
 }
 
 #[tauri::command]
@@ -1149,19 +1157,6 @@ mod tests {
     #[test]
     fn slug_produces_a_stable_id() {
         assert_eq!(slug("My Work Profile"), "my-work-profile");
-    }
-
-    #[test]
-    fn hello_parser_requires_the_exact_board_and_version() {
-        assert_eq!(
-            parse_hello("KOHLRAUSCH/1 DEVICE kohlrausch-rp2040-macropad 0.1.0"),
-            Some("0.1.0".to_owned())
-        );
-        assert!(parse_hello("KOHLRAUSCH/1 DEVICE other-board 0.1.0").is_none());
-        assert!(parse_hello("KOHLRAUSCH/1 DEVICE kohlrausch-rp2040-macropad").is_none());
-        assert!(
-            parse_hello("KOHLRAUSCH/1 DEVICE kohlrausch-rp2040-macropad 0.1.0 extra").is_none()
-        );
     }
 
     #[test]

@@ -3,7 +3,8 @@ if(NOT DEFINED ENV{PICO_SDK_PATH})
   message(FATAL_ERROR "Set PICO_SDK_PATH to a Raspberry Pi Pico SDK checkout before configuring firmware.")
 endif()
 include($ENV{PICO_SDK_PATH}/external/pico_sdk_import.cmake)
-project(kohlrausch_firmware VERSION 0.1.0 LANGUAGES C CXX ASM)
+project(kohlrausch_firmware VERSION 0.2.0 LANGUAGES C CXX ASM)
+string(TIMESTAMP KOHLRAUSCH_BUILD_STAMP "%Y%m%d%H%M%S" UTC)
 
 set(KOHLRAUSCH_BOARD_FILE
   "${CMAKE_CURRENT_SOURCE_DIR}/../packages/board-definitions/boards/kohlrausch-rp2040.json")
@@ -68,11 +69,14 @@ target_compile_features(kohlrausch_firmware PRIVATE cxx_std_20)
 target_include_directories(kohlrausch_firmware PRIVATE include src)
 target_include_directories(kohlrausch_firmware PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
 target_compile_definitions(kohlrausch_firmware PRIVATE
-  KOHLRAUSCH_FIRMWARE_VERSION="${PROJECT_VERSION}"
+  # Use the full 4 KB SCRATCH_Y bank for the core 0 stack (default is 2 KB).
+  PICO_STACK_SIZE=0x1000
+  KOHLRAUSCH_FIRMWARE_VERSION="${PROJECT_VERSION}+${KOHLRAUSCH_BUILD_STAMP}"
   KOHLRAUSCH_ENABLE_OLED=$<BOOL:${KOHLRAUSCH_ENABLE_OLED}>
 )
 target_link_libraries(kohlrausch_firmware
   pico_stdlib
+  pico_bootrom
   hardware_flash
   pico_flash
   tinyusb_device

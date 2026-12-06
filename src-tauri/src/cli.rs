@@ -32,6 +32,9 @@ enum Command {
     Flash {
         #[arg(long)]
         dry_run: bool,
+        /// Firmware image (.uf2) to validate
+        #[arg(long)]
+        file: Option<std::path::PathBuf>,
     },
 }
 
@@ -140,7 +143,7 @@ Hardware metadata:
   Confirmed diode direction: columns-to-rows
   OLED controller, resolution, and I2C address: pending verification
 OLED support: disabled in this firmware build
-Firmware updates through the desktop app: unavailable
+Firmware updates: FLASH button in Kohlrausch Konfig (validated, confirmed, verified after write)
 "
 }
 
@@ -204,15 +207,28 @@ fn run_cli(command: Command) {
                 std::process::exit(1);
             }
         },
-        // Flashing remains disabled until identification, target validation, confirmation,
-        // progress/error handling and post-flash verification exist. Dry-run never writes.
-        Command::Flash { dry_run: true } => write_cli_output(
-            "No firmware operation initiated: flashing disabled (no verified device/target). Dry-run has no effect.\n",
+        // The CLI never writes firmware: flashing needs the GUI's explicit
+        // confirmation dialog. --dry-run validates an image without writing.
+        Command::Flash { dry_run: true, file: Some(path) } => match crate::flash::read_firmware_file(&path) {
+            Ok(image) => write_cli_output(
+                &format!(
+                    "Valid Kohlrausch firmware: board {}, version {}, {} UF2 blocks, {} bytes of flash.\nDry run: nothing was written.\n",
+                    image.board_id, image.version, image.blocks, image.flash_bytes
+                ),
+                false,
+            ),
+            Err(error) => {
+                write_cli_output(&format!("Invalid firmware image: {error}\nDry run: nothing was written.\n"), true);
+                std::process::exit(1);
+            }
+        },
+        Command::Flash { dry_run: true, file: None } => write_cli_output(
+            "Dry run: pass --file <firmware.uf2> to validate an image. Nothing was written.\n",
             false,
         ),
-        Command::Flash { dry_run: false } => {
+        Command::Flash { dry_run: false, .. } => {
             write_cli_output(
-                "Firmware update unavailable: flashing disabled pending device identification, target validation, confirmation and verification.\n",
+                "Flashing needs explicit confirmation: use the FLASH button in Kohlrausch Konfig. Nothing was written.\n",
                 true,
             );
             std::process::exit(2);
@@ -287,6 +303,6 @@ mod tests {
         assert!(
             report.contains("OLED controller, resolution, and I2C address: pending verification")
         );
-        assert!(report.contains("Firmware updates through the desktop app: unavailable"));
+        assert!(report.contains("Firmware updates: FLASH button in Kohlrausch Konfig"));
     }
 }

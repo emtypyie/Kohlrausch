@@ -92,8 +92,9 @@ bool read_slot(std::uint32_t offset, DeviceConfig& output, StoredConfigInfo& inf
 
 bool ConfigStore::load(DeviceConfig& output, StoredConfigInfo& info, char* error,
                        std::size_t error_size) {
-  DeviceConfig first{};
-  DeviceConfig second{};
+  // Static: two DeviceConfig locals used ~13 KB of a 2 KB stack at boot.
+  static DeviceConfig first;
+  static DeviceConfig second;
   StoredConfigInfo first_info{};
   StoredConfigInfo second_info{};
   const bool first_valid =
@@ -116,7 +117,8 @@ bool ConfigStore::load(DeviceConfig& output, StoredConfigInfo& info, char* error
     output = second;
     info = second_info;
   } else {
-    output = default_config();
+    static const DeviceConfig kEmpty{};
+    output = kEmpty;
     info = StoredConfigInfo{};
     have_stored_ = false;
     last_sequence_ = 0;
@@ -179,7 +181,7 @@ bool ConfigStore::verify_last_write(char* error,
     return set_error(error, error_size, "no-stored-config");
   }
   const std::uint32_t offset = last_slot_ == 0 ? kSlotAOffset : kSlotBOffset;
-  DeviceConfig readback{};
+  static DeviceConfig readback;
   StoredConfigInfo readback_info{};
   if (!read_slot(offset, readback, readback_info, error, error_size)) {
     return set_error(error, error_size, "flash-readback-fail");

@@ -1,6 +1,7 @@
 #include "board_hardware.hpp"
 #include "config_store.hpp"
 #include "device_config.hpp"
+#include "pico/bootrom.h"
 #include "pico/stdlib.h"
 #include "tusb.h"
 
@@ -15,6 +16,11 @@
 #ifndef KOHLRAUSCH_FIRMWARE_VERSION
 #define KOHLRAUSCH_FIRMWARE_VERSION "development"
 #endif
+
+// Identification marker read by the desktop app from a .uf2 file before
+// flashing, and compared against the HELLO reply afterwards.
+extern "C" __attribute__((used)) const char kohlrausch_firmware_id[] =
+    "KOHLRAUSCH-FW-ID:kohlrausch-rp2040-macropad:" KOHLRAUSCH_FIRMWARE_VERSION ";";
 
 namespace {
 
@@ -78,6 +84,62 @@ void respond(const char* text) {
   tud_cdc_write_flush();
 }
 
+// HID reports go through a FIFO and are only handed to TinyUSB once the
+// interrupt endpoint is free. Calling tud_hid_*_report() while the previous
+// report is still waiting for the host poll fails silently, which dropped key
+// presses, macro characters and mouse clicks.
+struct HidReport {
+  std::uint8_t report_id;
+  std::uint8_t modifiers_or_buttons;
+  std::array<std::uint8_t, 6> keys;
+  std::int8_t wheel;
+};
+
+std::array<HidReport, 32> hid_queue{};
+std::size_t hid_head = 0;
+std::size_t hid_size = 0;
+
+void enqueue_report(const HidReport& report) {
+  if (!tud_mounted()) return;
+  if (hid_size == hid_queue.size()) {
+    // Queue full: replace the newest entry so the final state still reaches
+    // the host and no key can be left stuck down.
+    hid_queue[(hid_head + hid_size - 1) % hid_queue.size()] = report;
+    return;
+  }
+  hid_queue[(hid_head + hid_size) % hid_queue.size()] = report;
+  ++hid_size;
+}
+
+void queue_keyboard(std::uint8_t modifiers, const std::uint8_t* keys) {
+  HidReport report{kReportIdKeyboard, modifiers, {}, 0};
+  std::copy_n(keys, report.keys.size(), report.keys.begin());
+  enqueue_report(report);
+}
+
+void queue_mouse(std::uint8_t buttons, std::int8_t wheel) {
+  enqueue_report({kReportIdMouse, buttons, {}, wheel});
+}
+
+void flush_hid() {
+  if (!tud_mounted()) {
+    hid_size = 0;
+    return;
+  }
+  if (hid_size == 0 || !tud_hid_ready()) return;
+  const auto& report = hid_queue[hid_head];
+  const bool sent =
+      report.report_id == kReportIdKeyboard
+          ? tud_hid_keyboard_report(kReportIdKeyboard, report.modifiers_or_buttons,
+                                    report.keys.data())
+          : tud_hid_mouse_report(kReportIdMouse, report.modifiers_or_buttons, 0, 0,
+                                 report.wheel, 0);
+  if (sent) {
+    hid_head = (hid_head + 1) % hid_queue.size();
+    --hid_size;
+  }
+}
+
 void clear_held_keys() {
   held_keys.fill(false);
   held_modifiers.fill(0);
@@ -86,7 +148,7 @@ void clear_held_keys() {
 
 void send_empty_keyboard() {
   const std::array<std::uint8_t, 6> keys{};
-  tud_hid_keyboard_report(kReportIdKeyboard, 0, keys.data());
+  queue_keyboard(0, keys.data());
 }
 
 void send_held_report() {
@@ -101,7 +163,7 @@ void send_held_report() {
       keys[count++] = held_keycodes[key];
     }
   }
-  tud_hid_keyboard_report(kReportIdKeyboard, modifiers, keys.data());
+  queue_keyboard(modifiers, keys.data());
 }
 
 void enqueue_mouse_pulse(std::uint32_t at_ms, std::uint8_t buttons,
@@ -145,7 +207,7 @@ void update_mouse(std::uint32_t now_ms) {
   while (mouse_size != 0) {
     const auto& pulse = mouse_pulses[mouse_head];
     if (static_cast<std::int32_t>(now_ms - pulse.at_ms) < 0) break;
-    tud_hid_mouse_report(kReportIdMouse, pulse.buttons, 0, 0, pulse.wheel, 0);
+    queue_mouse(pulse.buttons, pulse.wheel);
     mouse_head = (mouse_head + 1) % mouse_pulses.size();
     --mouse_size;
   }
@@ -225,7 +287,7 @@ void update_macro(std::uint32_t now_ms) {
   const auto& step = active_macro->steps[macro_step_index];
   if (step.kind == static_cast<std::uint8_t>(kohlrausch::BindingKind::Chord)) {
     const std::array<std::uint8_t, 6> keys{step.keycode, 0, 0, 0, 0, 0};
-    tud_hid_keyboard_report(kReportIdKeyboard, step.modifiers, keys.data());
+    queue_keyboard(step.modifiers, keys.data());
     macro_step_active = true;
     macro_release_at = now_ms + kMacroHoldMs;
     return;
@@ -240,11 +302,22 @@ void update_macro(std::uint32_t now_ms) {
   }
 }
 
+// Only sent while the desktop app holds the port open (DTR asserted), so
+// presses made while the app is closed are never replayed later.
+void send_host_event(std::uint8_t key_index) {
+  if (!tud_cdc_connected()) return;
+  char line[64]{};
+  std::snprintf(line, sizeof(line), "KOHLRAUSCH/1 EVENT HOST layer=%u key=%u\r\n",
+                static_cast<unsigned>(active_layer), static_cast<unsigned>(key_index));
+  respond(line);
+}
+
 void handle_key_event(const kohlrausch::ports::KeyEvent& event,
                       std::uint32_t now_ms) {
   const auto index = static_cast<std::size_t>(event.key);
   if (index >= held_keys.size()) return;
   if (event.pressed) {
+    if (tud_suspended()) tud_remote_wakeup();
     if (active_macro != nullptr) {
       if (index == active_macro_key) {
         stop_macro(true);
@@ -270,6 +343,9 @@ void handle_key_event(const kohlrausch::ports::KeyEvent& event,
       case kohlrausch::BindingKind::Macro:
         start_macro(binding.macro_index, static_cast<std::uint8_t>(index), now_ms);
         break;
+      case kohlrausch::BindingKind::Host:
+        send_host_event(static_cast<std::uint8_t>(index));
+        break;
       case kohlrausch::BindingKind::None:
         break;
     }
@@ -284,6 +360,20 @@ void handle_key_event(const kohlrausch::ports::KeyEvent& event,
 void skip_spaces(const char*& cursor) {
   while (*cursor == ' ') ++cursor;
 }
+
+void reboot_to_bootsel() {
+  stop_macro(false);
+  clear_held_keys();
+  respond("KOHLRAUSCH/1 BOOTSEL OK\r\n");
+  // Give the host time to collect the reply and the key-up report.
+  const auto until = to_ms_since_boot(get_absolute_time()) + 150;
+  while (static_cast<std::int32_t>(to_ms_since_boot(get_absolute_time()) - until) < 0) {
+    tud_task();
+    flush_hid();
+  }
+  reset_usb_boot(0, 0);
+}
+
 
 bool parse_number(const char*& cursor, int base, std::uint32_t& value) {
   skip_spaces(cursor);
@@ -392,7 +482,8 @@ void handle_config_command(const char* command) {
       config_error("crc-mismatch");
       return;
     }
-    kohlrausch::DeviceConfig candidate{};
+    // Static: DeviceConfig is ~6.6 KB and the main stack is only a few KB.
+    static kohlrausch::DeviceConfig candidate;
     char parse_error[32]{};
     if (!kohlrausch::parse_config(config_staging.data(), config_expected_size,
                                   candidate, parse_error, sizeof(parse_error))) {
@@ -438,7 +529,7 @@ void handle_config_command(const char* command) {
   }
 
   if (std::strcmp(command, "RESET") == 0) {
-    const auto fallback = kohlrausch::default_config();
+    static const kohlrausch::DeviceConfig fallback{};
     kohlrausch::StoredConfigInfo new_info{};
     char save_error[32]{};
     if (!config_store.save(fallback, new_info, save_error, sizeof(save_error))) {
@@ -474,6 +565,8 @@ void handle_command(const char* command) {
     std::snprintf(response, sizeof(response), "KOHLRAUSCH/1 STATUS layer=%u\r\n",
                   static_cast<unsigned>(active_layer));
     respond(response);
+  } else if (std::strcmp(command, "KOHLRAUSCH/1 BOOTSEL") == 0) {
+    reboot_to_bootsel();
   } else if (std::strncmp(command, kConfigPrefix,
                           sizeof(kConfigPrefix) - 1) == 0) {
     handle_config_command(command + sizeof(kConfigPrefix) - 1);
@@ -581,6 +674,8 @@ uint16_t tud_hid_get_report_cb(uint8_t instance, uint8_t report_id,
 int main() {
   stdio_init_all();
   tusb_init();
+  // Keep the identification marker referenced so the linker cannot drop it.
+  (void)*static_cast<const volatile char*>(kohlrausch_firmware_id);
 
   char config_error_text[32]{};
   config_store.load(current_config, current_info, config_error_text,
@@ -603,6 +698,7 @@ int main() {
 
   while (true) {
     tud_task();
+    flush_hid();
     poll_commands();
     const auto now = to_ms_since_boot(get_absolute_time());
     scanner.poll(now);
@@ -623,6 +719,8 @@ int main() {
     while (scanner.next_event(event)) {
       handle_key_event(event, now);
     }
+    tud_task();
+    flush_hid();
     sleep_ms(5);
   }
 }

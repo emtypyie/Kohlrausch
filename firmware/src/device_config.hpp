@@ -24,6 +24,10 @@ enum class BindingKind : std::uint8_t {
   Chord = 1,
   Mouse = 2,
   Macro = 3,
+  // Host action (website/application): the device reports the key press to
+  // the desktop app over CDC, and the app runs the action from the user's own
+  // saved profile. Key bindings only; never valid as a macro step.
+  Host = 4,
 };
 
 enum class MouseAction : std::uint8_t {

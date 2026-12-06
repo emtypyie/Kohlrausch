@@ -203,6 +203,23 @@ void test_macro_timing_modes() {
   }
 }
 
+void test_host_binding() {
+  DeviceConfig config{};
+  config.layers[0].keys[1].kind = static_cast<std::uint8_t>(BindingKind::Host);
+  std::array<std::uint8_t, kConfigMaxBytes> bytes{};
+  const auto size = serialize_config(config, bytes.data(), bytes.size());
+  DeviceConfig parsed{};
+  char error[32]{};
+  assert(parse_config(bytes.data(), size, parsed, error, sizeof(error)));
+  assert(parsed.layers[0].keys[1].kind ==
+         static_cast<std::uint8_t>(BindingKind::Host));
+
+  // Host bindings carry no payload; stray fields are rejected.
+  bytes[kConfigHeaderSize + 8 + 2] = 0x04;
+  assert(!parse_config(bytes.data(), size, parsed, error, sizeof(error)));
+  assert(std::strcmp(error, "config-binding") == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -216,4 +233,5 @@ int main() {
   test_macro_timing_modes();
   test_crc();
   test_rejects_malformed();
+  test_host_binding();
 }

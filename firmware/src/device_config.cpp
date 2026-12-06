@@ -61,6 +61,9 @@ bool valid_binding(const KeyBinding& binding, std::uint8_t macro_count) {
     case BindingKind::Macro:
       return binding.modifiers == 0 && binding.keycode == 0 &&
              binding.mouse_action == 0 && binding.macro_index < macro_count;
+    case BindingKind::Host:
+      return binding.modifiers == 0 && binding.keycode == 0 &&
+             binding.macro_index == 0 && binding.mouse_action == 0;
     default:
       return false;
   }
@@ -182,7 +185,11 @@ bool parse_config(const std::uint8_t* data, std::size_t size, DeviceConfig& outp
     return set_error(error, error_size, "config-layers-truncated");
   }
 
-  DeviceConfig candidate{};
+  // Static scratch: DeviceConfig is ~6.6 KB, far larger than the RP2040 main
+  // stack. Parsing is single-threaded, so one shared instance is safe.
+  static const DeviceConfig kEmpty{};
+  static DeviceConfig candidate;
+  candidate = kEmpty;
   candidate.schema_version = kConfigSchemaVersion;
   candidate.layer_count = kConfigLayerCount;
   candidate.macro_count = macro_count;

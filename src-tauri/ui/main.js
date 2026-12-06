@@ -1140,15 +1140,15 @@
     $(".conn-status").textContent = connected ? "CONNECTED" : "DISCONNECTED";
     $(".conn-dot").classList.toggle("connected", connected);
     $(".conn-dot").classList.toggle("disconnected", !connected);
-    $("#sync-profile").disabled = !connected || state.syncBusy;
+    $("#sync-profile").disabled = !connected || state.syncBusy || state.flashBusy;
     if (!connected) {
       $("#sync-status").textContent =
-        "Connect a Kohlrausch device to sync. Website and application actions remain host-only.";
+        "Connect a Kohlrausch device to sync. Website and application keys run through this app, so keep it running (closing the window keeps it in the tray).";
     }
   }
 
   async function scanDevicePorts({ announce = false, reportErrors = false } = {}) {
-    if (deviceScanInFlight || state.syncBusy) return;
+    if (deviceScanInFlight || state.syncBusy || state.flashBusy) return;
     deviceScanInFlight = true;
     try {
       const result = await invoke("scan_ports");
@@ -1172,6 +1172,64 @@
   $("#refresh-ports").addEventListener("click", () =>
     scanDevicePorts({ announce: true, reportErrors: true })
   );
+
+  /* ---------------- firmware update ---------------- */
+  state.flashBusy = false;
+  function setFlashState(text) { $("#flash-state").textContent = text || ""; }
+
+  function listen(eventName, handler) {
+    try {
+      if (tauri && tauri.event) void tauri.event.listen(eventName, (event) => handler(event.payload));
+    } catch (error) {
+      console.warn("Cannot listen for " + eventName, error);
+    }
+  }
+
+  listen("kohlrausch://flash-progress", (progress) => {
+    if (!progress) return;
+    setFlashState(progress.percent + "%");
+    setStatus(progress.message);
+  });
+
+  listen("kohlrausch://host-action", (notice) => {
+    if (notice && notice.message) setStatus(notice.message);
+  });
+
+  // While the window is hidden in the tray, stop UI polling; the background
+  // device thread keeps website/application keys working on its own.
+  listen("kohlrausch://visibility", (visible) => {
+    if (visible) {
+      startDevicePolling();
+    } else if (deviceScanTimer !== null) {
+      window.clearInterval(deviceScanTimer);
+      deviceScanTimer = null;
+    }
+  });
+
+  $("#flash-button").addEventListener("click", async () => {
+    if (state.flashBusy || state.syncBusy) return;
+    state.flashBusy = true;
+    $("#flash-button").disabled = true;
+    $("#sync-profile").disabled = true;
+    setFlashState("");
+    setStatus("Choose a Kohlrausch firmware file (.uf2)…");
+    try {
+      const result = await invoke("flash_firmware");
+      if (result) {
+        setStatus(result.status);
+        setFlashState("OK");
+      } else {
+        setStatus("Firmware update cancelled · nothing was written");
+      }
+    } catch (error) {
+      setStatus("Flash failed · " + message(error));
+      setFlashState("FAILED");
+    } finally {
+      state.flashBusy = false;
+      $("#flash-button").disabled = false;
+      void scanDevicePorts();
+    }
+  });
 
   $("#sync-profile").addEventListener("click", async () => {
     if (!state.devicePort || state.syncBusy) return;
